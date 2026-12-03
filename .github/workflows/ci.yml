@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ['macos-15-intel', 'ubuntu-latest']
+        os: ['macos-26', 'ubuntu-24.04']
 
         # swift: ['nightly-6.3', 'nightly-main']
         swift: ['6.3.2']
@@ -69,6 +69,8 @@ jobs:
           fi
 
       - name: "Test Swift Package on Android"
+        # arm macOS runners can't run the emulator
+        if: runner.os == 'Linux'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ matrix.android-api }}
@@ -78,6 +80,8 @@ jobs:
             SWIFT_JAVA_JNI_CORE=0 skip android test --apk --verbose
 
       - name: "Test Swift Package on Android (SWIFT_JAVA_JNI_CORE)"
+        # arm macOS runners can't run the emulator
+        if: runner.os == 'Linux'
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: ${{ matrix.android-api }}
