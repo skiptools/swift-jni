@@ -410,6 +410,181 @@ let isAndroid = false
         }
     }
 
+    // MARK: - Lookup cache
+
+    /// `JClass(name:)` caches only the classes it loads through `globalClassLoader`, which `JNI.jni`'s setter takes from the
+    /// thread's context ClassLoader. With SWIFT_JAVA_JNI_CORE, `attachJVM` doesn't call the setter, and the threads it attaches
+    /// have no context ClassLoader, so set one first.
+    private func requireGlobalClassLoader() throws -> JClassLoader {
+        if JClassLoader.globalClassLoader == nil {
+            let classLoaderClass = try JClass(name: "java/lang/ClassLoader", systemClass: true)
+            let getSystemClassLoader = try #require(classLoaderClass.getStaticMethodID(name: "getSystemClassLoader", sig: "()Ljava/lang/ClassLoader;"))
+            let systemClassLoader: JavaObjectPointer = try classLoaderClass.callStatic(method: getSystemClassLoader, options: [], args: [])
+            try JThread.currentThread.setContextClassLoader(JClassLoader(systemClassLoader))
+            JNI.jni = JNI.jni
+        }
+        return try #require(JClassLoader.globalClassLoader)
+    }
+
+    @Test func testClassLoaderLookupsAreCached() throws {
+        try jniContext {
+            let loader = try requireGlobalClassLoader()
+            let a = try JClass(name: "java/util/ArrayList")
+            let b = try JClass(name: "java/util/ArrayList")
+            #expect(!a.ownsRef && !b.ownsRef)
+            #expect(a.ptr == b.ptr, "one global ref per name")
+            #expect(a.name == "java/util/ArrayList")
+
+            // an insert that loses the race gets the cached ref back
+            let dup: JavaObjectPointer = try #require(JNI.jni.newGlobalRef(a.ptr))
+            if case .raced(let winner) = JLookupCache.shared.cacheClass(dup, "java/util/ArrayList", loader: loader) {
+                #expect(winner == a.ptr)
+            } else {
+                Issue.record("expected .raced")
+            }
+            JNI.jni.deleteGlobalRef(dup)
+
+            // FindClass lookups stay uncached, each with its own ref
+            let sys = try JClass(name: "java/util/ArrayList", systemClass: true)
+            #expect(sys.ownsRef)
+            #expect(sys.ptr != a.ptr)
+            #expect(JNI.jni.withEnv { $0.IsSameObject($1, sys.ptr, a.ptr) } == 1)
+        }
+    }
+
+    @Test func testCachedClassRefOutlivesItsInstances() throws {
+        try jniContext {
+            _ = try requireGlobalClassLoader()
+            let ptr = try JClass(name: "java/util/ArrayList").ptr
+            for _ in 0..<1_000 {
+                _ = try JClass(name: "java/util/ArrayList")
+            }
+            let cls = try JClass(name: "java/util/ArrayList")
+            #expect(cls.ptr == ptr)
+            let ctor = try #require(cls.getMethodID(name: "<init>", sig: "()V"))
+            let size = try #require(cls.getMethodID(name: "size", sig: "()I"))
+            let list = try cls.create(ctor: ctor, options: [], args: [])
+            let n: Int32 = try list.call(method: size, options: [], args: [])
+            #expect(n == 0)
+        }
+    }
+
+    @Test func testMemberIDsAreCached() throws {
+        try jniContext {
+            _ = try requireGlobalClassLoader()
+            let cls = try JClass(name: "java/lang/Integer")
+            let key = JLookupCache.MemberKey(cls: cls.ptr, kind: .method, name: "intValue", sig: "()I")
+            let first = try #require(cls.getMethodID(name: "intValue", sig: "()I"))
+            #expect(JLookupCache.shared.cachedMember(key) == first.methodID)
+            let again = try #require(try JClass(name: "java/lang/Integer").getMethodID(name: "intValue", sig: "()I"))
+            #expect(again.methodID == first.methodID)
+
+            let valueOf = try #require(cls.getStaticMethodID(name: "valueOf", sig: "(I)Ljava/lang/Integer;"))
+            #expect(JLookupCache.shared.cachedMember(.init(cls: cls.ptr, kind: .staticMethod, name: "valueOf", sig: "(I)Ljava/lang/Integer;")) == valueOf.methodID)
+            let boxed: JavaObjectPointer = try cls.callStatic(method: valueOf, options: [], args: [JavaParameter(i: 42)])
+            let unboxed: Int32 = try boxed.call(method: first, options: [], args: [])
+            #expect(unboxed == 42)
+
+            let maxValue = try #require(cls.getStaticFieldID(name: "MAX_VALUE", sig: "I"))
+            #expect(JLookupCache.shared.cachedMember(.init(cls: cls.ptr, kind: .staticField, name: "MAX_VALUE", sig: "I")) == maxValue.fieldID)
+            let max: Int32 = cls.getStatic(field: maxValue, options: [])
+            #expect(max == .max)
+            // same name and sig, other kind: its own entry
+            #expect(cls.getFieldID(name: "MAX_VALUE", sig: "I") == nil)
+
+            // an uncached class looks up every time
+            let sys = try JClass(name: "java/lang/Integer", systemClass: true)
+            let sysID = try #require(sys.getMethodID(name: "intValue", sig: "()I"))
+            #expect(sysID.methodID == first.methodID, "IDs are per class, not per ref")
+            #expect(JLookupCache.shared.cachedMember(.init(cls: sys.ptr, kind: .method, name: "intValue", sig: "()I")) == nil)
+        }
+    }
+
+    @Test func testFailedLookupsAreNotCached() throws {
+        try jniContext {
+            let loader = try requireGlobalClassLoader()
+            let cls = try JClass(name: "java/lang/Integer")
+            for _ in 0..<2 {
+                #expect(cls.getMethodID(name: "noSuchMethod", sig: "()V") == nil)
+                #expect(JNI.jni.exceptionCheck() == 0, "NoSuchMethodError cleared")
+            }
+            #expect(JLookupCache.shared.cachedMember(.init(cls: cls.ptr, kind: .method, name: "noSuchMethod", sig: "()V")) == nil)
+
+            for _ in 0..<2 {
+                #expect(throws: (any Error).self) { try JClass(name: "com/example/NoSuchClass") }
+                #expect(JNI.jni.exceptionCheck() == 0)
+            }
+            #expect(JLookupCache.shared.cachedClass("com/example/NoSuchClass", loader: loader) == nil)
+        }
+    }
+
+    @Test func testConcurrentLookupsShareOneRef() async throws {
+        // Threads race to cache each class, then detach: the refs and IDs they cached must stay valid on other threads
+        let names = ["java/util/LinkedList", "java/util/TreeMap", "java/util/ArrayDeque", "java/util/HashSet"]
+        try jniContext { _ = try requireGlobalClassLoader() }
+        let lookups = try await withThrowingTaskGroup(of: [Int].self) { group in
+            for _ in 0..<64 {
+                group.addTask {
+                    try jniContext {
+                        try names.flatMap { name in
+                            let cls = try JClass(name: name)
+                            let size = try #require(cls.getMethodID(name: "size", sig: "()I"))
+                            return [Int(bitPattern: cls.ptr), Int(bitPattern: size.methodID)]
+                        }
+                    }
+                }
+            }
+            return try await group.reduce(into: []) { $0.append($1) }
+        }
+        try jniContext {
+            for (n, name) in names.enumerated() {
+                let cls = try JClass(name: name)
+                let ctor = try #require(cls.getMethodID(name: "<init>", sig: "()V"))
+                let size = try #require(cls.getMethodID(name: "size", sig: "()I"))
+                for lookup in lookups {
+                    #expect(lookup[2 * n] == Int(bitPattern: cls.ptr), "\(name)")
+                    #expect(lookup[2 * n + 1] == Int(bitPattern: size.methodID), "\(name)")
+                }
+                let obj = try cls.create(ctor: ctor, options: [], args: [])
+                let count: Int32 = try obj.call(method: size, options: [], args: [])
+                #expect(count == 0)
+            }
+        }
+    }
+
+    @Test func testClassCacheFollowsGlobalClassLoader() throws {
+        try jniContext {
+            let oldLoader = try requireGlobalClassLoader()
+            let old = try JClass(name: "java/util/Vector")
+            let size = try #require(old.getMethodID(name: "size", sig: "()I"))
+
+            // setting JNI.jni again (as each JNI_OnLoad does) replaces globalClassLoader: the class cache starts over
+            JClassLoader.setThreadClassLoader()
+            JNI.jni = JNI.jni
+            let newLoader = try #require(JClassLoader.globalClassLoader)
+            #expect(newLoader !== oldLoader)
+            let new = try JClass(name: "java/util/Vector")
+            #expect(!new.ownsRef)
+            #expect(new.ptr != old.ptr)
+            #expect(JNI.jni.withEnv { $0.IsSameObject($1, new.ptr, old.ptr) } == 1)
+
+            // an insert through the replaced loader isn't cached
+            let ref: JavaObjectPointer = try #require(JNI.jni.newGlobalRef(old.ptr))
+            if case .staleLoader = JLookupCache.shared.cacheClass(ref, "java/util/Stack", loader: oldLoader) {
+            } else {
+                Issue.record("expected .staleLoader")
+            }
+            JNI.jni.deleteGlobalRef(ref)
+            #expect(JLookupCache.shared.cachedClass("java/util/Stack", loader: newLoader) == nil)
+
+            // the dropped entries' refs are not deleted: a class that borrowed one still works
+            let ctor = try #require(old.getMethodID(name: "<init>", sig: "()V"))
+            let list = try old.create(ctor: ctor, options: [], args: [])
+            let n: Int32 = try list.call(method: size, options: [], args: [])
+            #expect(n == 0)
+        }
+    }
+
     // MARK: - System properties (differ between Android and desktop JVMs)
 
     @Test func testSystemProperties() throws {
