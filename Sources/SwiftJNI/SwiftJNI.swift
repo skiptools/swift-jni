@@ -551,9 +551,18 @@ extension JPrimitiveProtocol where JWrapperType.JConvertibleType == Self {
 
 open class JObject: JObjectProtocol, @unchecked Sendable {
     let ptr: JavaObjectPointer
+    /// Whether deinit deletes `ptr`; false for a class ref borrowed from `JLookupCache`, which lives for the process.
+    let ownsRef: Bool
 
     public init(_ ptr: JavaObjectPointer) {
         self.ptr = JNI.jni.newGlobalRef(ptr)
+        self.ownsRef = true
+    }
+
+    /// Adopts an existing global ref, which is deleted on deinit only when `owned`.
+    init(globalRef: JavaObjectPointer, owned: Bool) {
+        self.ptr = globalRef
+        self.ownsRef = owned
     }
 
     public convenience init?(_ ptr: JavaObjectPointer?) {
@@ -567,11 +576,14 @@ open class JObject: JObjectProtocol, @unchecked Sendable {
     #if SWIFT_JAVA_JNI_CORE
     public required init(fromJNI value: JavaObjectPointer?, in environment: JNIEnvironment) {
         self.ptr = JNI.jni.newGlobalRef(value!)
+        self.ownsRef = true
     }
     #endif
 
     deinit {
-        jniContext { JNI.jni.deleteGlobalRef(ptr) }
+        if ownsRef {
+            jniContext { JNI.jni.deleteGlobalRef(ptr) }
+        }
     }
 
     /// Return a reference to this object that will not become invalid if this `JObject` struct is deallocated.
@@ -677,6 +689,11 @@ public final class JClass : JObject, @unchecked Sendable {
         super.init(ptr)
     }
 
+    init(globalRef: JavaObjectPointer, name: String, owned: Bool) {
+        self.name = name
+        super.init(globalRef: globalRef, owned: owned)
+    }
+
     /// Looks up the Java class by name.
     /// - Parameters:
     ///   - name: the name of the Java class, like `java/lang/String`
@@ -684,8 +701,22 @@ public final class JClass : JObject, @unchecked Sendable {
     public convenience init(name: String, systemClass: Bool = false) throws {
         if !systemClass, let classLoader = JClassLoader.globalClassLoader {
             // use the same ClassLoader as when JNI was initialized, which will include the classes bundled with the app
+            if let cached = JLookupCache.shared.cachedClass(name, loader: classLoader) {
+                self.init(globalRef: cached, name: name, owned: false)
+                return
+            }
             let cls = try classLoader.loadClass(name.split(separator: "/").joined(separator: "."))
-            self.init(cls, name: name)
+            let globalRef: JavaObjectPointer = JNI.jni.newGlobalRef(cls)
+            JNI.jni.deleteLocalRef(cls)
+            switch JLookupCache.shared.cacheClass(globalRef, name, loader: classLoader) {
+            case .cached:
+                self.init(globalRef: globalRef, name: name, owned: false)
+            case .raced(let winner):
+                JNI.jni.deleteGlobalRef(globalRef)
+                self.init(globalRef: winner, name: name, owned: false)
+            case .staleLoader:
+                self.init(globalRef: globalRef, name: name, owned: true)
+            }
         } else {
             // findClass will use the Thread's ClassLoader, and when the thread is created natively, it will only be the bootstrap ClassLoader, which doesn't contain any classes embedded in the app itself
             guard let cls = JNI.jni.findClass(name) else {
@@ -706,23 +737,33 @@ public final class JClass : JObject, @unchecked Sendable {
     #endif
 
     public func getFieldID(name: String, sig: String) -> JavaFieldID? {
-        defer { JNI.jni.checkExceptionAndClear() }
-        return JNI.jni.withEnv { $0.GetFieldID($1, self.ptr, name, sig).flatMap(JavaFieldID.init) }
+        memberID(.field, name, sig) { $0.GetFieldID($1, self.ptr, name, sig) }.map(JavaFieldID.init)
     }
 
     public func getStaticFieldID(name: String, sig: String) -> JavaFieldID? {
-        defer { JNI.jni.checkExceptionAndClear() }
-        return JNI.jni.withEnv { $0.GetStaticFieldID($1, self.ptr, name, sig).flatMap(JavaFieldID.init) }
+        memberID(.staticField, name, sig) { $0.GetStaticFieldID($1, self.ptr, name, sig) }.map(JavaFieldID.init)
     }
 
     public func getMethodID(name: String, sig: String) -> JavaMethodID? {
-        defer { JNI.jni.checkExceptionAndClear() }
-        return JNI.jni.withEnv { $0.GetMethodID($1, self.ptr, name, sig).flatMap(JavaMethodID.init) }
+        memberID(.method, name, sig) { $0.GetMethodID($1, self.ptr, name, sig) }.map(JavaMethodID.init)
     }
 
     public func getStaticMethodID(name: String, sig: String) -> JavaMethodID? {
-        defer { JNI.jni.checkExceptionAndClear() }
-        return JNI.jni.withEnv { $0.GetStaticMethodID($1, self.ptr, name, sig).flatMap(JavaMethodID.init) }
+        memberID(.staticMethod, name, sig) { $0.GetStaticMethodID($1, self.ptr, name, sig) }.map(JavaMethodID.init)
+    }
+
+    /// Performs the lookup and clears the exception a failed one throws. IDs on a cached class are memoized; failures are not.
+    private func memberID(_ kind: JLookupCache.Member, _ name: String, _ sig: String, _ lookup: (JNINativeInterface, JNIEnvPointer) -> OpaquePointer?) -> OpaquePointer? {
+        let key = ownsRef ? nil : JLookupCache.MemberKey(cls: ptr, kind: kind, name: name, sig: sig)
+        if let key, let id = JLookupCache.shared.cachedMember(key) {
+            return id
+        }
+        let id = JNI.jni.withEnv(lookup)
+        JNI.jni.checkExceptionAndClear()
+        if let key, let id {
+            JLookupCache.shared.cacheMember(id, key)
+        }
+        return id
     }
 
     public func create(ctor: JavaMethodID, options: JConvertibleOptions, args: [JavaParameter]) throws -> JavaObjectPointer {
@@ -764,6 +805,85 @@ public final class JClassLoader: JObject, @unchecked Sendable {
 
     fileprivate func loadClass(_ name: String) throws -> jclass {
         try call(method: Self.loadClassID, options: [], args: [name.toJavaParameter(options: [])])
+    }
+}
+
+/// Caches the classes `JClass(name:)` loads through `JClassLoader.globalClassLoader`, and the member IDs looked up on them.
+///
+/// Skip's generated bridges declare `Java_class` and their `Java_*_methodID`s as computed statics where they can't store one
+/// (such as in a protocol extension), so without a cache every bridged call loads its class through the ClassLoader, creates and
+/// deletes a global ref, and looks up the member ID again. Each cached class keeps one global ref for the life of the process,
+/// which keeps the class loaded, so its member IDs stay valid on every thread. JNI calls are made outside the lock, since loading
+/// or initializing a class runs Java code that may call back into the cache.
+final class JLookupCache: @unchecked Sendable {
+    static let shared = JLookupCache()
+
+    enum Member: UInt8 {
+        case field, staticField, method, staticMethod
+    }
+
+    struct MemberKey: Hashable {
+        /// A cached class's global ref, which is never deleted, so it can't be reused for another class.
+        let cls: JavaObjectPointer
+        let kind: Member
+        let name: String
+        let sig: String
+    }
+
+    enum ClassInsert {
+        case cached
+        /// Another thread cached the class first: the caller deletes its own ref and uses this one.
+        case raced(JavaObjectPointer)
+        /// `globalClassLoader` was replaced since the caller read it: the ref is not cached and stays the caller's to delete.
+        case staleLoader
+    }
+
+    private let mutex: UnsafeMutablePointer<pthread_mutex_t>
+    /// The loader `classes` were loaded through, retained so that another wrapper can't reuse its address. Setting `JNI.jni` again
+    /// replaces `globalClassLoader`, and the next insert starts `classes` over; the refs it drops are leaked rather than deleted,
+    /// since existing `JClass` instances may still borrow them.
+    private var loader: JClassLoader?
+    private var classes: [String: JavaObjectPointer] = [:]
+    private var members: [MemberKey: OpaquePointer] = [:]
+
+    private init() {
+        mutex = .allocate(capacity: 1)
+        pthread_mutex_init(mutex, nil)
+    }
+
+    private func locked<T>(_ body: () -> T) -> T {
+        pthread_mutex_lock(mutex)
+        defer { pthread_mutex_unlock(mutex) }
+        return body()
+    }
+
+    func cachedClass(_ name: String, loader: JClassLoader) -> JavaObjectPointer? {
+        locked { self.loader === loader ? classes[name] : nil }
+    }
+
+    func cacheClass(_ globalRef: JavaObjectPointer, _ name: String, loader: JClassLoader) -> ClassInsert {
+        locked {
+            if self.loader !== loader {
+                guard loader === JClassLoader.globalClassLoader else {
+                    return .staleLoader
+                }
+                self.loader = loader
+                classes = [:]
+            }
+            if let winner = classes[name] {
+                return .raced(winner)
+            }
+            classes[name] = globalRef
+            return .cached
+        }
+    }
+
+    func cachedMember(_ key: MemberKey) -> OpaquePointer? {
+        locked { members[key] }
+    }
+
+    func cacheMember(_ id: OpaquePointer, _ key: MemberKey) {
+        locked { members[key] = id }
     }
 }
 
